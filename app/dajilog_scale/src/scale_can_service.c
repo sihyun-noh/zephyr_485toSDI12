@@ -8,6 +8,15 @@
 
 K_THREAD_STACK_DEFINE(scale_can_service_stack, CONFIG_SCALE_CAN_THREAD_STACK_SIZE);
 
+#define SCALE_COMMAND_RETRY_WINDOW_MS 2000
+
+static bool same_command(const struct scale_command_msg *a,
+			 const struct scale_command_msg *b)
+{
+	return a->sequence == b->sequence && a->command == b->command &&
+	       a->value_mg == b->value_mg;
+}
+
 static bool scale_can_is_device_info_request(const struct scale_can_service *ctx,
 					      const struct can_frame *frame)
 {
@@ -63,10 +72,31 @@ static void scale_can_handle_device_info(struct scale_can_service *ctx,
 	}
 }
 
+static void scale_can_send_result(struct scale_can_service *ctx,
+				  const struct scale_command_result *result)
+{
+	struct can_frame ack;
+	int ret;
+
+	scale_can_encode_ack(&ack, result);
+	ret = can_bus_send(ctx->bus, &ack);
+	if (IS_ENABLED(CONFIG_SCALE_CAN_DIAGNOSTIC)) {
+		printk("SCALE CAN ACK seq=%u cmd=%d state=%d error=%d tx=%d\r\n",
+		       result->sequence, result->command, result->state,
+		       result->error, ret);
+	}
+}
+
 static void scale_can_service_thread(void *arg1, void *arg2, void *arg3)
 {
 	struct scale_can_service *ctx = arg1;
 	int64_t next_measurement = k_uptime_get();
+	struct scale_command_msg inflight_command = {0};
+	struct scale_command_msg completed_command = {0};
+	struct scale_command_result completed_result = {0};
+	int64_t completed_at = 0;
+	bool inflight = false;
+	bool completed = false;
 
 	ARG_UNUSED(arg2);
 	ARG_UNUSED(arg3);
@@ -75,27 +105,76 @@ static void scale_can_service_thread(void *arg1, void *arg2, void *arg3)
 		struct can_frame rx;
 		struct scale_command_msg command;
 		struct scale_state state;
+		struct scale_command_result result;
+		bool duplicate = false;
 		int ret;
+
+		while (scale_service_result_get(ctx->scale, &result) == 0) {
+			scale_can_send_result(ctx, &result);
+			if (inflight && result.sequence == inflight_command.sequence &&
+			    result.command == inflight_command.command) {
+				completed_command = inflight_command;
+				completed_result = result;
+				completed_at = k_uptime_get();
+				completed = true;
+				inflight = false;
+			}
+		}
 
 		ret = can_bus_receive(ctx->bus, &rx, K_MSEC(50));
 		if (ret == 0 && scale_can_is_device_info_request(ctx, &rx)) {
 			scale_can_handle_device_info(ctx, &rx);
+		} else if (ret == 0 && rx.id == SCALE_CAN_ID_COMMAND &&
+			   (rx.flags & CAN_FRAME_IDE) == 0U && rx.dlc == 8 &&
+			   rx.data[0] == SCALE_CAN_PROTOCOL_VERSION &&
+			   rx.data[1] == SCALE_CAN_OP_GET_CONFIG) {
+			struct can_frame config;
+
+			scale_service_state_get(ctx->scale, &state);
+			scale_can_encode_config(&config, &state, rx.data[2]);
+			(void)can_bus_send(ctx->bus, &config);
 		} else if (ret == 0 && rx.id == SCALE_CAN_ID_COMMAND) {
 			ret = scale_can_decode_command(&rx, &command);
 			if (ret == 0) {
-				ret = scale_service_post_command(ctx->scale, &command);
-				if (IS_ENABLED(CONFIG_SCALE_CAN_DIAGNOSTIC)) {
+				if (command.command == SCALE_CMD_GET_STATUS) {
+					ret = 0;
+				} else if (inflight && same_command(&command, &inflight_command)) {
+					duplicate = true;
+				} else if (completed &&
+					   k_uptime_get() - completed_at < SCALE_COMMAND_RETRY_WINDOW_MS &&
+					   same_command(&command, &completed_command)) {
+					scale_can_send_result(ctx, &completed_result);
+					duplicate = true;
+				} else if (inflight) {
+					ret = -EBUSY;
+				} else {
+					ret = scale_service_post_command(ctx->scale, &command);
+					if (ret == 0) {
+						inflight_command = command;
+						inflight = true;
+					}
+				}
+				if (!duplicate && IS_ENABLED(CONFIG_SCALE_CAN_DIAGNOSTIC)) {
 					printk("SCALE CAN RX std id=0x%03x op=0x%02x seq=%u value_mg=%ld post=%d\r\n",
 					       rx.id, rx.data[1], command.sequence,
 					       (long)command.value_mg, ret);
 				}
 
-				if (command.command == SCALE_CMD_GET_STATUS) {
+				if (!duplicate && command.command == SCALE_CMD_GET_STATUS) {
 					struct can_frame status;
 
 					scale_service_state_get(ctx->scale, &state);
 					scale_can_encode_status(&status, &state, command.sequence);
 					(void)can_bus_send(ctx->bus, &status);
+				} else if (!duplicate && ret != 0) {
+					scale_service_state_get(ctx->scale, &state);
+					result = (struct scale_command_result){
+						.sequence = command.sequence,
+						.command = command.command,
+						.state = state.calibration_state,
+						.error = ret,
+					};
+					scale_can_send_result(ctx, &result);
 				}
 			} else if (IS_ENABLED(CONFIG_SCALE_CAN_DIAGNOSTIC)) {
 				printk("SCALE CAN RX reject id=0x%03x op=0x%02x ret=%d\r\n",

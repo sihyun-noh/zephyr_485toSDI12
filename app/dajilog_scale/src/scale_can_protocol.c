@@ -3,6 +3,7 @@
 #include "scale_can_protocol.h"
 
 #include <errno.h>
+#include <stddef.h>
 
 static int32_t get_i32_le(const uint8_t *data)
 {
@@ -38,6 +39,9 @@ int scale_can_decode_command(const struct can_frame *frame,
 		break;
 	case SCALE_CAN_OP_CAL_SET_REFERENCE_MG:
 		command->command = SCALE_CMD_CAL_SET_REFERENCE_MG;
+		break;
+	case SCALE_CAN_OP_CAL_SET_DIVISION_G:
+		command->command = SCALE_CMD_CAL_SET_DIVISION_G;
 		break;
 	case SCALE_CAN_OP_CAL_ZERO_CAPTURE:
 		command->command = SCALE_CMD_CAL_ZERO_CAPTURE;
@@ -75,7 +79,39 @@ void scale_can_encode_status(struct can_frame *frame, const struct scale_state *
 	frame->data[1] = SCALE_CAN_OP_STATUS;
 	frame->data[2] = sequence;
 	frame->data[3] = (uint8_t)state->calibration_state;
-	put_i32_le(&frame->data[4], state->last_error);
+	put_i32_le(&frame->data[4], state->last_command_error);
+}
+
+void scale_can_encode_ack(struct can_frame *frame,
+			  const struct scale_command_result *result)
+{
+	*frame = (struct can_frame){
+		.id = SCALE_CAN_ID_RESPONSE,
+		.dlc = 8,
+	};
+	frame->data[0] = SCALE_CAN_PROTOCOL_VERSION;
+	frame->data[1] = SCALE_CAN_OP_ACK;
+	frame->data[2] = result->sequence;
+	frame->data[3] = (uint8_t)result->state;
+	put_i32_le(&frame->data[4], result->error);
+}
+
+void scale_can_encode_config(struct can_frame *frame, const struct scale_state *state,
+			     uint8_t sequence)
+{
+	*frame = (struct can_frame){
+		.id = SCALE_CAN_ID_RESPONSE,
+		.dlc = 8,
+	};
+	frame->data[0] = SCALE_CAN_PROTOCOL_VERSION;
+	frame->data[1] = SCALE_CAN_OP_CONFIG;
+	frame->data[2] = sequence;
+	frame->data[3] = (state->calibration.valid ? 1U : 0U) |
+			 (state->calibration_state != SCALE_CAL_IDLE ? 2U : 0U);
+	frame->data[4] = (uint8_t)state->calibration.division_g;
+	frame->data[5] = (uint8_t)(state->calibration.division_g >> 8);
+	frame->data[6] = (uint8_t)state->pending_calibration.division_g;
+	frame->data[7] = (uint8_t)(state->pending_calibration.division_g >> 8);
 }
 
 void scale_can_encode_measurement(struct can_frame *frame,

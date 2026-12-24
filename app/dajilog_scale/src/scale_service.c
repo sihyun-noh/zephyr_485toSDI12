@@ -15,6 +15,8 @@ K_THREAD_STACK_DEFINE(scale_service_stack, CONFIG_SCALE_SERVICE_THREAD_STACK_SIZ
 static void scale_update_weight(struct scale_state *state)
 {
 	int64_t numerator;
+	int64_t gross;
+	int64_t net;
 
 	if (!state->calibration.valid ||
 	    state->calibration.span_raw == state->calibration.zero_raw) {
@@ -23,11 +25,15 @@ static void scale_update_weight(struct scale_state *state)
 		return;
 	}
 
-	numerator = (int64_t)(state->filtered_raw - state->calibration.zero_raw) *
+	numerator = ((int64_t)state->filtered_raw - state->calibration.zero_raw) *
 		    state->calibration.reference_weight_mg;
-	state->gross_weight_mg = (int32_t)(numerator /
-		(state->calibration.span_raw - state->calibration.zero_raw));
-	state->net_weight_mg = state->gross_weight_mg - state->tare_weight_mg;
+	gross = numerator / ((int64_t)state->calibration.span_raw -
+			     state->calibration.zero_raw);
+	gross = CLAMP(gross, (int64_t)INT32_MIN, (int64_t)INT32_MAX);
+	state->gross_weight_mg = (int32_t)gross;
+	net = gross - state->tare_weight_mg;
+	state->net_weight_mg = scale_round_to_division_mg(
+		net, state->calibration.division_g);
 }
 
 static void scale_process_command(struct scale_service *ctx,
@@ -54,16 +60,34 @@ static void scale_process_command(struct scale_service *ctx,
 	} else if (command->command == SCALE_CMD_CAL_SAVE) {
 		ret = calibration_fsm_handle(state, command);
 		if (ret == 0) {
-			ret = calibration_store_save(&state->calibration);
-			state->calibration_state = ret == 0 ? SCALE_CAL_IDLE : SCALE_CAL_FAILED;
+			ret = calibration_store_save(&state->pending_calibration);
+			if (ret == 0) {
+				state->calibration = state->pending_calibration;
+				state->tare_weight_mg = 0;
+				state->tare_active = false;
+				scale_update_weight(state);
+				calibration_fsm_reset(state);
+			} else {
+				state->calibration_state = SCALE_CAL_FAILED;
+			}
 		}
 	} else if (command->command == SCALE_CMD_GET_STATUS) {
-		ret = 0;
+		k_mutex_unlock(&ctx->lock);
+		return;
 	} else {
 		ret = calibration_fsm_handle(state, command);
 	}
-	state->last_error = ret;
+	state->last_command_error = ret;
+	struct scale_command_result result = {
+		.sequence = command->sequence,
+		.command = command->command,
+		.state = state->calibration_state,
+		.error = ret,
+	};
 	k_mutex_unlock(&ctx->lock);
+	if (k_msgq_put(&ctx->result_msgq, &result, K_NO_WAIT) != 0) {
+		printk("SCALE command result queue full seq=%u\r\n", result.sequence);
+	}
 
 	printk("SCALE cmd=%d seq=%u ret=%d cal=%s\r\n", command->command,
 	       command->sequence, ret, calibration_state_name(state->calibration_state));
@@ -163,6 +187,8 @@ int scale_service_init(struct scale_service *ctx, struct ads1232 *adc)
 	k_mutex_init(&ctx->lock);
 	k_msgq_init(&ctx->command_msgq, ctx->command_buffer,
 		    sizeof(struct scale_command_msg), CONFIG_SCALE_SERVICE_MSGQ_DEPTH);
+	k_msgq_init(&ctx->result_msgq, ctx->result_buffer,
+		    sizeof(struct scale_command_result), CONFIG_SCALE_SERVICE_MSGQ_DEPTH);
 	calibration_fsm_reset(&ctx->state);
 
 	if (IS_ENABLED(CONFIG_SCALE_LOAD_CALIBRATION_AT_BOOT)) {
@@ -195,6 +221,16 @@ int scale_service_post_command(struct scale_service *ctx,
 	}
 
 	return k_msgq_put(&ctx->command_msgq, command, K_NO_WAIT);
+}
+
+int scale_service_result_get(struct scale_service *ctx,
+			     struct scale_command_result *result)
+{
+	if (ctx == NULL || result == NULL) {
+		return -EINVAL;
+	}
+
+	return k_msgq_get(&ctx->result_msgq, result, K_NO_WAIT);
 }
 
 void scale_service_state_get(struct scale_service *ctx, struct scale_state *out)

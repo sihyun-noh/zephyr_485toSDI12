@@ -4,7 +4,9 @@
 #include <zephyr/devicetree.h>
 #include <zephyr/drivers/uart.h>
 #include <zephyr/kernel.h>
+#include <zephyr/shell/shell.h>
 #include <zephyr/sys/printk.h>
+#include <zephyr/sys/atomic.h>
 #include <zephyr/usb/usb_device.h>
 
 #include <ads1232/ads1232.h>
@@ -17,6 +19,7 @@
 
 #include "scale_can_protocol.h"
 #include "scale_can_service.h"
+#include "calibration_fsm.h"
 #include "scale_service.h"
 
 #define USER_NODE DT_PATH(zephyr_user)
@@ -57,6 +60,33 @@ static struct oled_display oled = {
 
 static struct scale_service scale;
 static struct scale_can_service scale_can;
+static atomic_t scale_ready;
+
+static int cmd_scale_status(const struct shell *sh, size_t argc, char **argv) {
+  struct scale_state state;
+
+  ARG_UNUSED(argc);
+  ARG_UNUSED(argv);
+  if (atomic_get(&scale_ready) == 0) {
+    shell_print(sh, "Scale service not ready");
+    return 0;
+  }
+
+  scale_service_state_get(&scale, &state);
+  shell_print(sh, "cal=%s stable=%d raw=%ld net_mg=%ld",
+              calibration_state_name(state.calibration_state), state.stable,
+              (long)state.latest_raw, (long)state.net_weight_mg);
+  shell_print(sh, "active=%d e_g=%u pending=%d pending_e_g=%u cmd_err=%d adc_err=%d",
+              state.calibration.valid, state.calibration.division_g,
+              state.pending_calibration.valid, state.pending_calibration.division_g,
+              state.last_command_error, state.last_error);
+  return 0;
+}
+
+SHELL_STATIC_SUBCMD_SET_CREATE(scale_commands,
+    SHELL_CMD(status, NULL, "Show scale calibration and measurement state", cmd_scale_status),
+    SHELL_SUBCMD_SET_END);
+SHELL_CMD_REGISTER(scale, &scale_commands, "Scale diagnostics", NULL);
 static struct dajilog_device_profile device_profile = {
     .config =
         {
@@ -196,6 +226,7 @@ int main(void) {
   if (ret != 0) {
     return ret;
   }
+  atomic_set(&scale_ready, 1);
 
   if (IS_ENABLED(CONFIG_SCALE_CAN_ENABLE)) {
     ret = scale_can_service_init(&scale_can, &can1, &scale, &device_info);
